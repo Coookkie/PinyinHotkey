@@ -2,6 +2,8 @@
 
 **在 Photoshop（PS）和 Illustrator（AI）里保持中文拼音输入法开启，也能正常使用 A–Z 单键快捷键。** 例如按 `V` 切换工具。点进文字编辑区域后，照常输入拼音。
 
+> **系统要求：Windows 10 x64。** 目前仅在 Windows 10 上验证通过；**Windows 11 实测无法正常工作，暂不支持**。
+
 ## 项目背景
 
 在中文环境下使用 PS 和 AI 等工具的时候，Shift 键的使用不可避免。这往往会导致从英文输入法切换到中文输入法，而使得 A–Z 等便捷的非组合快捷键失效。
@@ -19,16 +21,17 @@
 | Windows 桌面、资源管理器 | Windows 10 | 已实测 | 桌面图标、资源管理器左侧导航树和右侧文件列表支持首字母定位。 |
 | 控制面板 | Windows 10 | 已实测 | 首页和「程序和功能」列表支持首字母定位。 |
 | 任务管理器 | Windows 10 | 部分适配 | 「进程」和「详细信息」列表已实测。便携版需在托盘启用任务管理器支持，服务版登录后自动启用。 |
+| Windows 11 | — | 不支持 | 实测无法正常工作，请使用 Windows 10。 |
 
 验证环境、各应用的具体版本及限制见[使用说明](./使用说明.md)。
 
 ## 下载与安装
 
-从仓库的 Releases 页面下载 `PinyinHotkey-v1.3.1-win-x64.zip` 并解压。两种版本共用一个 EXE。
+从仓库的 Releases 页面下载 `PinyinHotkey-v1.3.1-win-x64.zip` 并解压。两种版本共用一个 EXE。便携托盘版直接双击 EXE；服务版使用包内提供的 `install-service.bat` / `uninstall-service.bat`，不需要单独运行 `.ps1` 文件。
 
 ### 便携托盘版
 
-双击 `PinyinHotkey.exe` 即可运行。右键单击托盘图标，选择「退出」。
+双击 `PinyinHotkey.exe` 即可运行，无需安装脚本。右键单击托盘图标，选择「退出」。
 
 建议把 EXE 的**快捷方式**放进当前用户的启动文件夹。按 `Win + R`，输入 `shell:startup` 并回车，放入快捷方式后，程序会在每次登录时自动运行。 [微软的 Windows 启动应用说明](https://support.microsoft.com/en-us/windows/experience/startup-boot/configure-startup-applications-in-windows)
 
@@ -36,13 +39,11 @@
 
 一次安装，之后随系统启动。登录后自动启用任务管理器支持，日常无需操作托盘或确认管理员授权。
 
-用日常登录的管理员账户打开 64 位管理员 PowerShell，在解压目录运行：
+解压后双击 `install-service.bat`，在 Windows 授权提示中点「是」。脚本会自动请求管理员权限、注册服务并启动；完成后窗口会暂停并显示结果。
 
-```powershell
-.\安装.ps1 -Mode Service
-```
+卸载时双击 `uninstall-service.bat`。两个批处理内部使用 Windows 自带的 PowerShell 执行安装/卸载逻辑，不需要单独运行 `.ps1` 文件。服务版只支持 Windows 10。
 
-可在 Windows「服务」中启动或停止 `PinyinHotkey_Service`。卸载命令见[使用说明](./使用说明.md)。
+可在 Windows「服务」中启动或停止 `PinyinHotkey_Service`。
 
 发布包的 EXE 尚未签名。服务安装需要管理员权限，安装前可检查附带的 SHA-256 校验值并核对仓库源码。
 
@@ -65,7 +66,7 @@
 
 - **列表识别**。Windows 10 任务管理器的前台类为 `TaskManagerWindow`。「详细信息」用原生 `SysListView32`，父链为 `CtrlNotifySink → DirectUIHWND → NativeHWNDHost`。「进程」的焦点是 `DirectUIHWND`，需要找 ID 为 `30100` 的可见 `SysTabControl32`，用 `TCM_GETCURSEL` 查当前页，超时设为 15 ms。菜单打开、查询失败或页签未知时保留原按键。
 - **权限对照**。普通权限在控制面板可读取同类列表的行数，却无法对高权限任务管理器读取行数或投递按键，实测错误码为 `5`。因此普通进程处理设计软件，高权限辅助进程只处理任务管理器。
-- **服务版进程分工**。Windows 服务运行在 Session 0。安装脚本为指定账户注册两个交互式登录任务，分别以普通权限启动 `--service-desktop`，以及以最高可用权限启动 `--service-task-manager`。辅助进程确认同一会话内的桌面进程就绪后才安装钩子，服务停止后两个进程都会退出。 [服务源码](./PinyinHotkey_Service.cs) · [安装脚本](./安装.ps1)
+- **服务版进程分工**。Windows 服务运行在 Session 0。安装脚本为指定账户注册两个交互式登录任务，分别以普通权限启动 `--service-desktop`，以及以最高可用权限启动 `--service-task-manager`。辅助进程确认同一会话内的桌面进程就绪后才安装钩子，服务停止后两个进程都会退出。 [服务源码](./PinyinHotkey_Service.cs) · [服务版安装脚本](./install-service.bat)
 
 ## 给开发者的应用适配建议
 
