@@ -17,7 +17,7 @@ using H = System.IntPtr;
 
 [assembly: AssemblyTitle("PinyinHotkey")]
 [assembly: AssemblyProduct("PinyinHotkey")]
-[assembly: AssemblyFileVersion("1.4.2.0")]
+[assembly: AssemblyFileVersion("1.4.3.0")]
 [assembly: AssemblyDescription("Single-key shortcuts for Chinese IME in design apps.")]
 
 class PinyinHotkey {
@@ -109,6 +109,33 @@ class PinyinHotkey {
             }
             return group.Valid()?group:null;
         }
+        // 读取结束后复核同一组仍在原侧：可见组留在选项栏，隐藏组留在存储区。
+        bool InPlace(Group group,bool active) {
+            for(int i=0;i<6;i++)
+                if(Visible(group.Handles[i])!=(active && (i==0 || Pattern[i]=="Edit")))
+                    return false;
+            return true;
+        }
+        // 仅在找不到配对组时扫描隐藏区，判断是否已经出现任意完整的文字工具形状。
+        // 2027-01-01 实测：PS 2020 首次进入文字编辑前，隐藏区只有零散的
+        // ComboBox#3708 等不完整控件，不能把这个当作完整配对组。
+        bool HasStoredTextGroup(H storage) {
+            var recent=new string[Pattern.Length];
+            int count=0;
+            H h=H.Zero;
+            for(int i=0;;i++) {
+                if(i>=2048) return true;
+                h=Child(storage,h,null);
+                if(h==H.Zero) return false;
+                recent[count%Pattern.Length]=Kind(h);
+                count++;
+                if(count<Pattern.Length) continue;
+                bool match=true;
+                for(int j=0;j<Pattern.Length;j++)
+                    if(recent[(count-Pattern.Length+j)%Pattern.Length]!=Pattern[j]) { match=false; break; }
+                if(match) return true;
+            }
+        }
 
         internal Mode Inspect(H root) {
             if(root==H.Zero) return Mode.Unknown;
@@ -170,14 +197,18 @@ class PinyinHotkey {
                 if(partner!=null) return Mode.Unknown;
                 partner=candidate;
             }
-            if(partner==null) return Mode.Unknown;
+            if(partner==null) {
+                // PS 2020 首次进入文字编辑前只构建了可见的空闲组；隐藏区没有完整的
+                // 配对组，只有零散控件（实测含一个后接 Static 的 ComboBox#3708）。
+                // 这种状态是文字工具空闲，不能因为配对失败把 V/B 等首键交给输入法。
+                // 若隐藏区已有任意完整文字形状组、存储区不可用或读取期间换位，仍放行原按键。
+                if(HasStoredTextGroup(storage)) return Mode.Unknown;
+                return InPlace(current,true) ? Mode.TypeIdle : Mode.Unknown;
+            }
             Mode result=current.Compare(partner);
             if(result==Mode.TypeIdle) {
                 // 枚举期间若两组发生换位，不得依据旧的空闲状态转发。
-                for(int i=0;i<6;i++) {
-                    if(Visible(current.Handles[i])!=(i==0 || Pattern[i]=="Edit") ||
-                       Visible(partner.Handles[i])) return Mode.Unknown;
-                }
+                if(!InPlace(current,true) || !InPlace(partner,false)) return Mode.Unknown;
             }
             return result;
         }
@@ -382,7 +413,7 @@ class PinyinHotkey {
         using (var timer = new System.Windows.Forms.Timer { Interval = 250 })
         using (var launcher = new BackgroundWorker()) {
             const string enable = "启用任务管理器支持（需要管理员权限）";
-            const string trayTitle = "PinyinHotkey 1.4.2 实验版";
+            const string trayTitle = "PinyinHotkey 1.4.3";
             const string exitHint = " · 右键菜单退出";
             var item = new ToolStripMenuItem(enable);
             menu.Items.Add(item);
@@ -480,7 +511,10 @@ class PinyinHotkey {
         Filter handler=Route;
         using (var single=new Mutex(true, InstanceName,out first))
         using (var tray=new NotifyIcon { Icon=System.Drawing.SystemIcons.Application }) {
-            if (!first) { MessageBox.Show("PinyinHotkey 已在运行。请右键单击托盘图标，选择「退出」。", "PinyinHotkey"); return; }
+            if (!first) {
+                MessageBox.Show("PinyinHotkey 已在运行。\n\n请右键单击任务栏托盘中的 PinyinHotkey 图标并选择「退出」。\n如果托盘没有显示图标，请点击任务栏右下角的「^」展开隐藏图标，找到 PinyinHotkey 后再右键退出。", "PinyinHotkey");
+                return;
+            }
             H hook=SetWindowsHookExW(13,handler,Marshal.GetHINSTANCE(typeof(PinyinHotkey).Module),0);
             if (hook==H.Zero) { MessageBox.Show("快捷键过滤器启动失败", "PinyinHotkey"); return; }
             try { RunTray(tray); } finally { AiBridge.Stop(); UnhookWindowsHookEx(hook); GC.KeepAlive(handler); }
