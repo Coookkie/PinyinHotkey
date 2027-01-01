@@ -2,7 +2,7 @@
 
 **在 Photoshop（PS）、Illustrator（AI）和 ZBrush 里保持中文拼音输入法开启，也能正常使用 A–Z 单键快捷键。** 例如按 `V` 切换工具。点进文字编辑区域后，照常输入拼音。它也支持部分 Windows 列表的首字母定位。
 
-> **系统要求：Windows 10 x64。** 目前仅在 Windows 10 上验证通过；**Windows 11 实测无法正常工作，暂不支持**。
+> **系统要求：Windows 10 x64。** 目前仅在 Windows 10 上验证通过；**Windows 11 暂未测试**。
 
 ## v1.4.3 更新
 
