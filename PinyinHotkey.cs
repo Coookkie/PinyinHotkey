@@ -17,7 +17,7 @@ using H = System.IntPtr;
 
 [assembly: AssemblyTitle("PinyinHotkey")]
 [assembly: AssemblyProduct("PinyinHotkey")]
-[assembly: AssemblyFileVersion("1.4.3.0")]
+[assembly: AssemblyFileVersion("1.4.4.0")]
 [assembly: AssemblyDescription("Single-key shortcuts for Chinese IME in design apps.")]
 
 class PinyinHotkey {
@@ -153,7 +153,7 @@ class PinyinHotkey {
             if(view==H.Zero) return Mode.Unknown;
 
             Group current=null;
-            int combos=0,edits=0;
+            int combos=0,visibleCombos=0,edits=0;
             bool partial=false;
             child=H.Zero;
             for(int i=0;;i++) {
@@ -166,6 +166,7 @@ class PinyinHotkey {
                 if(c!="ComboBox") continue;
                 combos++;
                 if(!Visible(child)) continue;
+                visibleCombos++;
                 H next=Child(view,child,null);
                 if(next==H.Zero || Kind(next)!="ComboBox" || Visible(next)) continue;
                 H third=Child(view,next,null);
@@ -177,8 +178,11 @@ class PinyinHotkey {
                 current=g;
             }
             if(current==null) {
-                // 常规画笔等也有数值框。只有疑似残缺的文字组才保守放行。
-                return partial || (combos>=3 && edits==3) ? Mode.Unknown : Mode.OtherTool;
+                // 常规画笔等也有数值框。PS 2023 的图章工具选项栏有 3 个 ComboBox
+                // （其中 2 个可见）和 3 个 Edit，不能仅凭数量当作残缺文字组。
+                // 文字组的 3 个 ComboBox 只有首个可见，因此仅在可见下拉框不超过
+                // 1 个时才按残缺文字组保守放行。
+                return partial || (combos>=3 && edits==3 && visibleCombos<=1) ? Mode.Unknown : Mode.OtherTool;
             }
 
             H storage=Child(root,H.Zero,"PSCtlStorage");
@@ -413,7 +417,7 @@ class PinyinHotkey {
         using (var timer = new System.Windows.Forms.Timer { Interval = 250 })
         using (var launcher = new BackgroundWorker()) {
             const string enable = "启用任务管理器支持（需要管理员权限）";
-            const string trayTitle = "PinyinHotkey 1.4.3";
+            const string trayTitle = "PinyinHotkey 1.4.4";
             const string exitHint = " · 右键菜单退出";
             var item = new ToolStripMenuItem(enable);
             menu.Items.Add(item);
