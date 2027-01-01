@@ -1,6 +1,6 @@
-# PinyinHotkey v1.3.1
+# PinyinHotkey v1.4.0
 
-**在 Photoshop（PS）和 Illustrator（AI）里保持中文拼音输入法开启，也能正常使用 A–Z 单键快捷键。** 例如按 `V` 切换工具。点进文字编辑区域后，照常输入拼音。
+**在 Photoshop（PS）、Illustrator（AI）和 ZBrush里保持中文拼音输入法开启，也能正常使用 A–Z 单键快捷键。** 例如按 `V` 切换工具。点进文字编辑区域后，照常输入拼音。
 
 > **系统要求：Windows 10 x64。** 目前仅在 Windows 10 上验证通过；**Windows 11 实测无法正常工作，暂不支持**。
 
@@ -16,6 +16,7 @@
 
 | 应用或场景 | 实测版本 | 适配度 | 已验证的操作 |
 | --- | --- | --- | --- |
+| ZBrush | 2022 | 独立实验版已实测 | Shift 切换中英文后使用单键、连续按 B → S → T 选笔刷、SubTool 中文重命名、退出后的首键均通过。 |
 | Photoshop | 2023（24.0.0.59） | 已实测 | `B`、`V`、`E` 等单键切换工具。点进文字层可输入中文，退出编辑后恢复快捷键。 |
 | Illustrator | 2023（27.0.0）、2026 | 已实测 | 2023 验证了单键切换工具和中文文字编辑。2026 已在另一台电脑上运行成功。 |
 | Windows 桌面、资源管理器 | Windows 10 | 已实测 | 桌面图标、资源管理器左侧导航树和右侧文件列表支持首字母定位。 |
@@ -27,7 +28,7 @@
 
 ## 下载与安装
 
-从仓库的 Releases 页面下载 `PinyinHotkey-v1.3.1-win-x64.zip` 并解压。两种版本共用一个 EXE。便携托盘版直接双击 EXE；服务版使用包内提供的 `install-service.bat` / `uninstall-service.bat`，不需要单独运行 `.ps1` 文件。
+从仓库的 Releases 页面下载 `PinyinHotkey-v1.4.0-win-x64.zip` 并解压。两种版本共用一个 EXE。便携托盘版直接双击 EXE；服务版使用包内提供的 `install-service.bat` / `uninstall-service.bat`，不需要单独运行 `.ps1` 文件。
 
 ### 便携托盘版
 
@@ -54,6 +55,10 @@
 `Route` 通过 `WH_KEYBOARD_LL` 接收按键。收到 `WM_KEYDOWN` 时，先筛出 A–Z，排除带 Shift、Ctrl、Alt 或 Win 的组合，再用 `GetGUIThreadInfo(0)` 取前台线程的 `hwndActive`、`hwndFocus` 和 `hwndCaret`。有插入符、焦点为空或窗口查询失败时，原按键继续走 `CallNextHookEx`。
 
 自绘画布和自绘文本框可能在编辑时也返回空插入符，所以还要由 `Shortcut` 匹配应用和面板。命中后，程序向焦点窗口 `PostMessageW(WM_KEYDOWN)`，随消息带上虚拟键和原扫描码。只有投递成功才吞掉原按下事件。松开事件仍走原路径。 [按键入口和白名单源码](./PinyinHotkey.cs)
+
+### ZBrush 2022 的快捷键与重命名
+
+v1.4.0 新增 ZBrush 支持。程序在每次按键时确认前台主窗口属于 ZBrush.exe，焦点仍在主窗口，且没有可见的标准输入框。重命名框刚获得焦点时可能还没有插入符，因此同时检查焦点和子窗口。无需配置输入法或指定 ZBrush 安装目录。
 
 ### Photoshop 和 Illustrator 中难以区分选中文字工具和正在编辑文字的问题
 

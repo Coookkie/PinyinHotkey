@@ -15,7 +15,7 @@ using H = System.IntPtr;
 
 [assembly: AssemblyTitle("PinyinHotkey")]
 [assembly: AssemblyProduct("PinyinHotkey")]
-[assembly: AssemblyFileVersion("1.3.1.0")]
+[assembly: AssemblyFileVersion("1.4.0.0")]
 [assembly: AssemblyDescription("Single-key shortcuts for Chinese IME in design apps.")]
 
 class PinyinHotkey {
@@ -91,10 +91,55 @@ class PinyinHotkey {
         return page == (H)0 || page == (H)2 || page == (H)3 || page == (H)4;
     }
 
+    [DllImport("user32")] static extern H GetForegroundWindow();
+    [DllImport("user32")] static extern uint GetWindowThreadProcessId(H window, out uint pid);
+    [DllImport("user32")] static extern bool IsWindowEnabled(H window);
+    [DllImport("user32")] static extern bool IsIconic(H window);
+    [DllImport("user32")] static extern H GetWindow(H window, uint cmd);
+    [DllImport("kernel32")] static extern H OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32", CharSet=CharSet.Unicode)]
+    static extern bool QueryFullProcessImageName(H process, uint flags, System.Text.StringBuilder path, ref int size);
+    [DllImport("kernel32")] static extern bool CloseHandle(H handle);
+
+    // 只查询当前窗口所属的进程，允许 ZBrush 在工具启动之后打开或重启。
+    static bool IsZBrushProcess(H window) {
+        uint pid;
+        if (GetWindowThreadProcessId(window, out pid)==0 || pid==0) return false;
+        H process=OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (process==H.Zero) return false;
+        try {
+            var path=new System.Text.StringBuilder(1024);
+            int size=path.Capacity;
+            return QueryFullProcessImageName(process, 0, path, ref size)
+                && path.ToString().EndsWith(@"\ZBrush.exe", StringComparison.OrdinalIgnoreCase);
+        } finally { CloseHandle(process); }
+    }
+
+    static bool ZBrushShortcut(Gui g) {
+        H w=g.active;
+        if (w!=g.focus || w!=GetForegroundWindow() || g.flags!=0 || g.caret!=H.Zero ||
+            g.capture!=H.Zero || g.menu!=H.Zero || g.move!=H.Zero ||
+            GetWindow(w,4)!=H.Zero || !IsWindowVisible(w) || !IsWindowEnabled(w) ||
+            IsIconic(w) || !IsZBrushProcess(w)) return false;
+
+        // ZBrush 2022 的 SubTool 重命名框可能先获得焦点，稍后才出现插入符。
+        bool editor=false;
+        EnumChildWindows(w,(child,data)=>{
+            if (IsWindowVisible(child)) {
+                string c=Class(child);
+                editor=c.Length==0 || c=="Edit" || c.StartsWith("RichEdit",StringComparison.OrdinalIgnoreCase)
+                    || c.StartsWith("ComboBox",StringComparison.OrdinalIgnoreCase);
+            }
+            return !editor;
+        },H.Zero);
+        return !editor && GetForegroundWindow()==w;
+    }
+
     static bool Shortcut(Gui g) {
         string app=Class(g.active), focus=Class(g.focus);
         if (app=="TaskManagerWindow") return !serviceDesktop && !taskManagerEnabled && TaskManagerList(g, focus);
         if (taskManagerOnly) return false;
+        if (app=="ZBrush") return ZBrushShortcut(g);
         if (app=="WorkerW" || app=="Progman") return focus=="SysListView32";
         if (app=="CabinetWClass") {
             // 右侧文件列表：SHELLDLL_DefView 下的 DirectUIHWND。
@@ -200,7 +245,7 @@ class PinyinHotkey {
         using (var timer = new System.Windows.Forms.Timer { Interval = 250 })
         using (var launcher = new BackgroundWorker()) {
             const string enable = "启用任务管理器支持（需要管理员权限）";
-            const string trayTitle = "PinyinHotkey 1.3.1";
+            const string trayTitle = "PinyinHotkey 1.4.0";
             const string exitHint = " · 右键菜单退出";
             var item = new ToolStripMenuItem(enable);
             menu.Items.Add(item);
