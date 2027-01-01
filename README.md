@@ -1,14 +1,24 @@
-# PinyinHotkey v1.4.1
+# PinyinHotkey v1.4.2 实验版
 
 **在 Photoshop（PS）、Illustrator（AI）和 ZBrush里保持中文拼音输入法开启，也能正常使用 A–Z 单键快捷键。** 例如按 `V` 切换工具。点进文字编辑区域后，照常输入拼音。
 
 > **系统要求：Windows 10 x64。** 目前仅在 Windows 10 上验证通过；**Windows 11 实测无法正常工作，暂不支持**。
 
+## v1.4.2 实验内容
+
+Photoshop 改用动态控件结构匹配。PS 2020 和 PS 2023 的两组 A/B 快照均通过离线回放，尚需真实按键验证。请先右键退出旧版托盘，再双击此目录的 `PinyinHotkey.exe`。两个版本共用单实例锁。验证步骤见 [使用说明](./使用说明.md)。
+
+程序在可见选项栏和隐藏的 `PSCtlStorage` 中寻找同一结构的两组控件。按顺序分别为 `ComboBox、ComboBox、Edit、ComboBox、Edit、Edit`。三对下拉框 ID 必须一一对应，按编号排序的三个编辑框 ID 差值必须相同且两组不交叠。两次实测中的偏移量分别为 6 和 4。代码不指定具体控件编号或偏移量。
+
+在两版样本中，较小的一组位于选项栏时正在编辑，较大的一组位于选项栏时仅选中了文字工具。其他版本仍需验证。出现多组候选、缺少配对组或选项栏不可用时优先保留原按键。
+
+在本目录运行 `tests\run.cmd` 可检查 AI 及 PS 规则。PS 回放会读取上级目录 `Data_Diagnostics` 中的 `PinyinHotkey-20270101-111032.txt` 和 `PinyinHotkey-20270101-111615.txt`。测试不会启动 Photoshop，也不会发送按键。
+
 ## v1.4.1 更新
 
 修复同一台电脑安装多个版本的 Illustrator 后，旧版本的单键快捷键可能失效的问题。程序根据前台 Illustrator 的主版本选择 COM 接口。AI 2023 使用 `Illustrator.Application.27`，AI 2025 使用 `Illustrator.Application.29`。不同进程的连接和重试计时相互独立。
 
-本机已验证 AI 2023 在通用接口指向 AI 2025 时能连接自己的版本接口。两个版本同时运行时的实键切换仍待验证。本次修复不涉及文字编辑时的崩溃。
+用户已在 v1.4.1 上验证 AI 2023 和 AI 2025 分别运行及同时运行。v1.4.2 保留此逻辑。
 
 ## 项目背景
 
@@ -34,7 +44,7 @@
 
 ## 下载与安装
 
-从仓库的 Releases 页面下载 `PinyinHotkey-v1.4.1-win-x64.zip` 并解压。两种版本共用一个 EXE。便携托盘版直接双击 EXE；服务版使用包内提供的 `install-service.bat` / `uninstall-service.bat`，不需要单独运行 `.ps1` 文件。
+解压本地实验包 `PinyinHotkey-v1.4.2-experimental-win-x64.zip`，建议先用便携托盘版测试。两种版本共用一个 EXE。便携托盘版直接双击 EXE；服务版使用包内提供的 `install-service.bat` / `uninstall-service.bat`，不需要单独运行 `.ps1` 文件。
 
 ### 便携托盘版
 
@@ -76,7 +86,7 @@ v1.4.0 新增 ZBrush 支持。程序在每次按键时确认前台主窗口属�
 
 | 应用 | 已验证的判据 | 容易误判的地方 |
 | --- | --- | --- |
-| Photoshop 2023 | 前台和焦点都为 `Photoshop` 时可用快捷键。焦点为 `PSViewC` 且直接父窗口是 `OWL.Document` 时，需要找到可见的 `OWL.ControlBar`，并确认它的后代中没有可见的编辑态控件 `6316`、`6317`、`6319`。代码另保留兼容 ID `3089`。 | 选中文字工具和实际编辑文字时都能看到 `ComboBox 3708`。只选工具时可见的是 `6320`、`6321`、`6323`，点进文字层后才出现上述编辑态 ID。 |
+| Photoshop 2020、2023 | 确认焦点在主窗口或文档画布。比较选项栏与隐藏区的文字工具控件组，判断当前显示的是哪一组。 | 两种状态都可能没有系统插入符。首次使用、布局变化或控件尚未创建时可能无法配对。 |
 | Illustrator 2023 | 前台类为 `illustrator`，焦点在主窗口，或焦点及其向上的窗口链命中 `OWL.Document`。工作线程按前台进程的文件主版本连接已运行的 Illustrator，调用 `DoJavaScript` 核对 `app.version` 并只读检查 `app.selection`。选区是 `TextRange`，或选区的父级是 `Story`，就把按键交给输入法。 | 仅选中文字对象和真正进入编辑时，窗口焦点、插入符和控件数量都可能一样。普通对象选区可以用快捷键。COM 失败、繁忙或超过 150 ms 时保留原按键。 |
 
 ### 普通权限下无法向任务管理器发送按键的问题

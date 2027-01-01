@@ -17,7 +17,7 @@ using H = System.IntPtr;
 
 [assembly: AssemblyTitle("PinyinHotkey")]
 [assembly: AssemblyProduct("PinyinHotkey")]
-[assembly: AssemblyFileVersion("1.4.1.0")]
+[assembly: AssemblyFileVersion("1.4.2.0")]
 [assembly: AssemblyDescription("Single-key shortcuts for Chinese IME in design apps.")]
 
 class PinyinHotkey {
@@ -42,22 +42,151 @@ class PinyinHotkey {
     [DllImport("user32")] static extern H SendMessageTimeoutW(H window, int message, H wParam, H lParam,
         uint flags, uint timeout, out H result);
     static string Class(H h) { var b=new System.Text.StringBuilder(80); GetClassName(h,b,80); return b.ToString(); }
-    // Photoshop 2023 区分“文字工具已选中”和“真正在编辑文字”：
-    // - 仅选中文字工具：选项栏是 ComboBox 3708 + Edit 6320/6321/6323；
-    // - 点进文字层开始编辑后：Edit 变成 6316/6317/6319，并出现提交/取消勾选。
-    // 3708 在两种状态下都存在，不能作为文字编辑的判据；否则选中文字工具但
-    // 未编辑时 B/V/E 会被错误地交给输入法。移动工具是 ComboBox 950，画笔工具
-    // 是 ComboBox 801 + Edit 6079–6082，都不包含以下编辑态 ID。
-    // 3089 保留给旧版 Photoshop 兼容。
-    static readonly int[] PsTextEditingIds = { 3089, 6316, 6317, 6319 };
-    static bool InControlBar(H h) {
-        for (int i=0;i<5;i++) {
-            h=GetParent(h);
-            if (h==H.Zero) return false;
-            if (Class(h)=="OWL.ControlBar") return true;
+    // PS 2020 和 2023 的两个文字工具组会在选项栏与 PSCtlStorage 间换位。
+    // 只配对同一主窗口中的直接子控件。每次按键重新读取，不缓存上一次的编辑状态。
+    internal class PsControls {
+        internal enum Mode { Unknown, OtherTool, TypeIdle, Editing }
+        [DllImport("user32", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        static extern H FindWindowExW(H parent,H after,string className,string title);
+
+        // 把只读 Win32 访问与判定分开，便于用实际窗口树回放同一份逻辑。
+        internal virtual H Child(H parent,H after,string type) {
+            return FindWindowExW(parent,after,type,null);
         }
-        return false;
+        internal virtual string Kind(H h) { return Class(h); }
+        internal virtual int Id(H h) { return GetDlgCtrlID(h); }
+        internal virtual bool Visible(H h) { return IsWindowVisible(h); }
+        internal virtual H VisibleBar(H root) {
+            H bar=H.Zero;
+            EnumChildWindows(root,(child,data)=>{
+                if (IsWindowVisible(child) && Class(child)=="OWL.ControlBar") {
+                    if (bar!=H.Zero) { bar=H.Zero; return false; }
+                    bar=child;
+                }
+                return true;
+            },H.Zero);
+            return bar;
+        }
+
+        sealed class Group {
+            internal readonly int[] Combo=new int[3], Edit=new int[3];
+            internal readonly H[] Handles=new H[6];
+            internal bool Valid() {
+                Array.Sort(Edit);
+                return Edit[0]>0 && Edit[0]<Edit[1] && Edit[1]<Edit[2] &&
+                    Combo[0]>0 && Combo[1]>0 && Combo[2]>0 &&
+                    Combo[0]!=Combo[1] && Combo[0]!=Combo[2] && Combo[1]!=Combo[2];
+            }
+            internal bool SameCombo(Group b) {
+                for(int i=0;i<3;i++) if(Combo[i]!=b.Combo[i]) return false;
+                return true;
+            }
+            internal Mode Compare(Group stored) {
+                int delta=Edit[0]-stored.Edit[0];
+                if (delta==0 || Edit[1]-stored.Edit[1]!=delta || Edit[2]-stored.Edit[2]!=delta)
+                    return Mode.Unknown;
+                // 两份采样中，编辑组的三个编号全部小于空闲组，且两组没有交叠。
+                if (Edit[2]<stored.Edit[0]) return Mode.Editing;
+                if (Edit[0]>stored.Edit[2]) return Mode.TypeIdle;
+                return Mode.Unknown;
+            }
+        }
+
+        // 两个实测版本均按此顺序枚举。隐藏的下拉框也是结构的一部分。
+        static readonly string[] Pattern={"ComboBox","ComboBox","Edit","ComboBox","Edit","Edit"};
+        Group ReadGroup(H parent,H first,bool active) {
+            var group=new Group();
+            H h=first;
+            int combo=0,edit=0;
+            for(int i=0;i<Pattern.Length;i++) {
+                if(i>0) h=Child(parent,h,null);
+                if(h==H.Zero || Kind(h)!=Pattern[i]) return null;
+                bool isEdit=Pattern[i]=="Edit";
+                if(Visible(h)!=(active && (i==0 || isEdit))) return null;
+                group.Handles[i]=h;
+                if(isEdit) group.Edit[edit++]=Id(h);
+                else group.Combo[combo++]=Id(h);
+            }
+            return group.Valid()?group:null;
+        }
+
+        internal Mode Inspect(H root) {
+            if(root==H.Zero) return Mode.Unknown;
+            H bar=VisibleBar(root);
+            if(bar==H.Zero) return Mode.Unknown;
+            H view=H.Zero,child=H.Zero;
+            for(int i=0;;i++) {
+                if(i>=64) return Mode.Unknown;
+                child=Child(bar,child,"PSViewC");
+                if(child==H.Zero) break;
+                if(!Visible(child)) continue;
+                if(view!=H.Zero) return Mode.Unknown;
+                view=child;
+            }
+            if(view==H.Zero) return Mode.Unknown;
+
+            Group current=null;
+            int combos=0,edits=0;
+            bool partial=false;
+            child=H.Zero;
+            for(int i=0;;i++) {
+                if(i>=256) return Mode.Unknown;
+                child=Child(view,child,null);
+                if(child==H.Zero) break;
+                string c=Kind(child);
+                if(c=="") return Mode.Unknown;
+                if(c=="Edit" && Visible(child)) edits++;
+                if(c!="ComboBox") continue;
+                combos++;
+                if(!Visible(child)) continue;
+                H next=Child(view,child,null);
+                if(next==H.Zero || Kind(next)!="ComboBox" || Visible(next)) continue;
+                H third=Child(view,next,null);
+                if(third==H.Zero || Kind(third)!="Edit" || !Visible(third)) continue;
+                partial=true;
+                var g=ReadGroup(view,child,true);
+                if(g==null) continue;
+                if(current!=null) return Mode.Unknown;
+                current=g;
+            }
+            if(current==null) {
+                // 常规画笔等也有数值框。只有疑似残缺的文字组才保守放行。
+                return partial || (combos>=3 && edits==3) ? Mode.Unknown : Mode.OtherTool;
+            }
+
+            H storage=Child(root,H.Zero,"PSCtlStorage");
+            if(storage==H.Zero || Visible(storage) || Child(root,storage,"PSCtlStorage")!=H.Zero)
+                return Mode.Unknown;
+            // 存储区可含数百个控件。仅展开与当前组首个下拉框编号相同的候选组。
+            Group partner=null;
+            child=H.Zero;
+            for(int i=0;;i++) {
+                if(i>=512) return Mode.Unknown;
+                child=Child(storage,child,"ComboBox");
+                if(child==H.Zero) break;
+                if(Id(child)!=current.Combo[0]) continue;
+                Group candidate=ReadGroup(storage,child,false);
+                if(candidate==null || !current.SameCombo(candidate)) continue;
+                if(partner!=null) return Mode.Unknown;
+                partner=candidate;
+            }
+            if(partner==null) return Mode.Unknown;
+            Mode result=current.Compare(partner);
+            if(result==Mode.TypeIdle) {
+                // 枚举期间若两组发生换位，不得依据旧的空闲状态转发。
+                for(int i=0;i<6;i++) {
+                    if(Visible(current.Handles[i])!=(i==0 || Pattern[i]=="Edit") ||
+                       Visible(partner.Handles[i])) return Mode.Unknown;
+                }
+            }
+            return result;
+        }
+
+        internal static bool CanIntercept(Mode mode) {
+            return mode==Mode.OtherTool || mode==Mode.TypeIdle;
+        }
     }
+    static readonly PsControls photoshop=new PsControls();
     // Windows 10 任务管理器。多个页面共用 DirectUIHWND，单凭焦点无法排除性能页。
     static bool TaskManagerList(Gui g, string focus) {
         const int menuFlags = 0x04 | 0x08 | 0x10; // GUI_INMENUMODE / SYSTEMMENUMODE / POPUPMENUMODE
@@ -189,17 +318,13 @@ class PinyinHotkey {
                    now.caret==H.Zero && IsForegroundProcess(g.active,pid);
         }
         if (app!="Photoshop") return false;
-        // 选择文字工具但尚未进入文本编辑时，Photoshop 会把焦点放在主窗口本身。
-        // 此时按键应继续作为工具快捷键，投递给这个主窗口即可（实测可切到画笔）。
-        // 真正点进文字层后焦点会变成 OWL.Document 下的 PSViewC，再走下面的文本工具保护。
-        if (focus=="Photoshop") return true;
-        if (focus!="PSViewC" || Class(GetParent(g.focus))!="OWL.Document") return false;
-        bool bar=false, font=false;
-        EnumChildWindows(g.active,(h,p)=>{ if (IsWindowVisible(h)) {
-            bar |= Class(h)=="OWL.ControlBar";
-            if (Array.IndexOf(PsTextEditingIds,GetDlgCtrlID(h))>=0 && InControlBar(h)) font=true;
-        } return !font; },H.Zero);
-        return bar && !font;
+        // 两类焦点共用文字输入保护，主窗口焦点也不直接接管。
+        if (g.focus!=g.active && (focus!="PSViewC" || Class(GetParent(g.focus))!="OWL.Document"))
+            return false;
+        if (!PsControls.CanIntercept(photoshop.Inspect(g.active))) return false;
+        var check=new Gui { size=g.size };
+        return GetGUIThreadInfo(0,ref check) && check.active==g.active && check.focus==g.focus &&
+            check.caret==H.Zero && GetForegroundWindow()==g.active;
     }
     static readonly int[] Modifiers = { 16, 17, 18, 91, 92 };
     static H Route(int code,H msg,H data) {
@@ -257,7 +382,7 @@ class PinyinHotkey {
         using (var timer = new System.Windows.Forms.Timer { Interval = 250 })
         using (var launcher = new BackgroundWorker()) {
             const string enable = "启用任务管理器支持（需要管理员权限）";
-            const string trayTitle = "PinyinHotkey 1.4.1";
+            const string trayTitle = "PinyinHotkey 1.4.2 实验版";
             const string exitHint = " · 右键菜单退出";
             var item = new ToolStripMenuItem(enable);
             menu.Items.Add(item);
