@@ -4,6 +4,8 @@
 // Pinyin stays. Shortcuts work.
 using System;
 using System.ComponentModel;
+using System.Collections.Generic;
+using System.Threading.Tasks;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -15,7 +17,7 @@ using H = System.IntPtr;
 
 [assembly: AssemblyTitle("PinyinHotkey")]
 [assembly: AssemblyProduct("PinyinHotkey")]
-[assembly: AssemblyFileVersion("1.4.0.0")]
+[assembly: AssemblyFileVersion("1.4.1.0")]
 [assembly: AssemblyDescription("Single-key shortcuts for Chinese IME in design apps.")]
 
 class PinyinHotkey {
@@ -96,10 +98,10 @@ class PinyinHotkey {
     [DllImport("user32")] static extern bool IsWindowEnabled(H window);
     [DllImport("user32")] static extern bool IsIconic(H window);
     [DllImport("user32")] static extern H GetWindow(H window, uint cmd);
-    [DllImport("kernel32")] static extern H OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32")] internal static extern H OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32", CharSet=CharSet.Unicode)]
-    static extern bool QueryFullProcessImageName(H process, uint flags, System.Text.StringBuilder path, ref int size);
-    [DllImport("kernel32")] static extern bool CloseHandle(H handle);
+    internal static extern bool QueryFullProcessImageName(H process, uint flags, System.Text.StringBuilder path, ref int size);
+    [DllImport("kernel32")] internal static extern bool CloseHandle(H handle);
 
     // 只查询当前窗口所属的进程，允许 ZBrush 在工具启动之后打开或重启。
     static bool IsZBrushProcess(H window) {
@@ -133,6 +135,11 @@ class PinyinHotkey {
             return !editor;
         },H.Zero);
         return !editor && GetForegroundWindow()==w;
+    }
+
+    internal static bool IsForegroundProcess(H window,uint expected) {
+        uint pid;
+        return GetForegroundWindow()==window && GetWindowThreadProcessId(window,out pid)!=0 && pid==expected;
     }
 
     static bool Shortcut(Gui g) {
@@ -174,7 +181,12 @@ class PinyinHotkey {
                 h=GetParent(h);
             }
             if (!inCanvas) return false;
-            return !AiBridge.IsEditing();
+            uint pid;
+            if (GetWindowThreadProcessId(g.active,out pid)==0 || !AiBridge.CanIntercept(g.active,pid)) return false;
+            // 等待期间可能切换版本或进入文本框。旧焦点的结果不能用于新窗口。
+            var now=new Gui { size=g.size };
+            return GetGUIThreadInfo(0,ref now) && now.active==g.active && now.focus==g.focus &&
+                   now.caret==H.Zero && IsForegroundProcess(g.active,pid);
         }
         if (app!="Photoshop") return false;
         // 选择文字工具但尚未进入文本编辑时，Photoshop 会把焦点放在主窗口本身。
@@ -245,7 +257,7 @@ class PinyinHotkey {
         using (var timer = new System.Windows.Forms.Timer { Interval = 250 })
         using (var launcher = new BackgroundWorker()) {
             const string enable = "启用任务管理器支持（需要管理员权限）";
-            const string trayTitle = "PinyinHotkey 1.4.0";
+            const string trayTitle = "PinyinHotkey 1.4.1";
             const string exitHint = " · 右键菜单退出";
             var item = new ToolStripMenuItem(enable);
             menu.Items.Add(item);
@@ -344,7 +356,6 @@ class PinyinHotkey {
         using (var single=new Mutex(true, InstanceName,out first))
         using (var tray=new NotifyIcon { Icon=System.Drawing.SystemIcons.Application }) {
             if (!first) { MessageBox.Show("PinyinHotkey 已在运行。请右键单击托盘图标，选择「退出」。", "PinyinHotkey"); return; }
-            AiBridge.Start();
             H hook=SetWindowsHookExW(13,handler,Marshal.GetHINSTANCE(typeof(PinyinHotkey).Module),0);
             if (hook==H.Zero) { MessageBox.Show("快捷键过滤器启动失败", "PinyinHotkey"); return; }
             try { RunTray(tray); } finally { AiBridge.Stop(); UnhookWindowsHookEx(hook); GC.KeepAlive(handler); }
@@ -414,7 +425,6 @@ class PinyinHotkey {
                             ownsDesktop = true;
                         }
                         if (!ownsDesktop) return;
-                        AiBridge.Start();
                     }
                     timer.Tick += delegate {
                         if (!ServiceActive(service, true) || taskManager && !DesktopIsRunning(ready))
@@ -435,95 +445,183 @@ class PinyinHotkey {
     }
 }
 
-// Read-only Illustrator bridge. COM is queried on this worker thread (never on the
-// keyboard-hook thread), with a short bounded wait. Any error/timeout is treated as
-// "not safe to intercept": original keys pass through, so keyboard input never hangs.
+// 每个前台 Illustrator 进程独立持有 COM 连接、请求和重试计时。
+// 钩子只等待本次请求。即使上一次查询超时，迟到的结果也不能交给下一键。
 static class AiBridge {
-    [DllImport("ole32.dll")] static extern int CoInitializeEx(IntPtr reserved, uint coInit);
     [DllImport("oleaut32.dll", PreserveSig=false)]
     static extern void GetActiveObject(ref Guid clsid, IntPtr reserved, [MarshalAs(UnmanagedType.IUnknown)] out object ppunk);
+    [DllImport("kernel32")] static extern uint WaitForSingleObject(H handle, uint timeout);
 
-    const string Script =
-        "(function(){try{var s=app.selection;if(!s)return '0';" +
-        "if(s.typename=='TextRange')return '1';" +
-        "try{if(s.parent&&s.parent.typename=='Story')return '1';}catch(e){}" +
-        "return '0';}catch(e){return 'E';}})()";
-
+    const string ProgId="Illustrator.Application";
+    const int TimeoutMs=150;
+    const uint WaitTimeout=258;
     static readonly object gate=new object();
-    static readonly AutoResetEvent request=new AutoResetEvent(false);
-    static readonly ManualResetEvent completed=new ManualResetEvent(false);
-    static Thread worker;
-    static bool pending;
-    static string result="E";
-    static volatile bool stopping;
-    static object illustrator;
-    static DateTime lastAttach=DateTime.MinValue;
+    static readonly Dictionary<uint,Worker> workers=new Dictionary<uint,Worker>();
+    static bool stopping;
 
-    public static void Start() {
-        lock (gate) {
-            if (worker!=null) return;
-            stopping=false;
-            worker=new Thread(Loop);
-            worker.IsBackground=true;
-            worker.Name="PinyinHotkey-AiBridge";
-            worker.Start();
+    internal enum State { Unknown, Editing, NotEditing }
+
+    internal static string RegistryValue(string path) {
+        using (var key=Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(path,false))
+            return key==null ? null : key.GetValue(null) as string;
+    }
+
+    // 只读查询注册表。未注册的版本不能盲目回退到最后安装的 Illustrator。
+    internal static Guid Resolve(string exe, int major, Func<string,string> read) {
+        if (major<=0 || String.IsNullOrEmpty(exe) ||
+            !String.Equals(System.IO.Path.GetFileName(exe),"Illustrator.exe",StringComparison.OrdinalIgnoreCase))
+            return Guid.Empty;
+        var version=major.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string value=read(ProgId+"."+version+@"\CLSID");
+        Guid id;
+        if (!String.IsNullOrEmpty(value)) return Guid.TryParse(value,out id) ? id : Guid.Empty;
+
+        // 某些安装只登记通用接口。必须能证明其本地服务器正是前台 EXE。
+        if (!Guid.TryParse(read(ProgId+@"\CLSID"),out id) || id==Guid.Empty) return Guid.Empty;
+        string command=read(@"CLSID\"+id.ToString("B")+@"\LocalServer32");
+        if (String.IsNullOrWhiteSpace(command)) return Guid.Empty;
+        command=command.TrimStart();
+        string prefix=command.StartsWith("\"",StringComparison.Ordinal) ? "\""+exe+"\"" : exe;
+        if (!command.StartsWith(prefix,StringComparison.OrdinalIgnoreCase) ||
+            (command.Length>prefix.Length && !Char.IsWhiteSpace(command[prefix.Length]))) return Guid.Empty;
+        return id;
+    }
+
+    internal static object Attach(Guid id) {
+        object obj;
+        GetActiveObject(ref id,H.Zero,out obj);
+        return obj;
+    }
+
+    // 版本检查和原有的选区检查合并在同一个只读调用中。
+    internal sealed class Connection : IDisposable {
+        readonly string exe,script;
+        readonly int major;
+        readonly Func<string,string> read;
+        readonly Func<Guid,object> attach;
+        readonly Stopwatch retry=new Stopwatch();
+        object app;
+
+        internal Connection(string path,int version,Func<string,string> registry,Func<Guid,object> connect) {
+            exe=path; major=version; read=registry; attach=connect;
+            script="(function(){try{if(parseInt(app.version,10)!="+
+                major.ToString(System.Globalization.CultureInfo.InvariantCulture)+")return 'V';"+
+                "var s=app.selection;if(!s)return '0';"+
+                "if(s.typename=='TextRange')return '1';"+
+                "try{if(s.parent&&s.parent.typename=='Story')return '1';}catch(e){}"+
+                "return '0';}catch(e){return 'E';}})()";
         }
-        request.Set(); // best-effort warm-up so the first AI shortcut is not delayed by attach
+
+        public void Dispose() {
+            object old=app;
+            app=null;
+            if (old!=null && Marshal.IsComObject(old)) {
+                try { Marshal.ReleaseComObject(old); } catch (InvalidComObjectException) {}
+            }
+        }
+
+        internal State Query(Func<bool> current) {
+            try {
+                if (app==null) {
+                    if (retry.IsRunning && retry.ElapsedMilliseconds<1000) return State.Unknown;
+                    retry.Restart();
+                    Guid id=Resolve(exe,major,read);
+                    if (id==Guid.Empty || !current()) return State.Unknown;
+                    app=attach(id);
+                    if (app==null) return State.Unknown;
+                    retry.Reset();
+                }
+                if (!current()) return State.Unknown;
+                object result=app.GetType().InvokeMember("DoJavaScript",BindingFlags.InvokeMethod,null,app,new object[]{script});
+                string code=Convert.ToString(result).Trim();
+                if (code=="0") return State.NotEditing;
+                if (code=="1") return State.Editing;
+                if (code=="V") { Dispose(); retry.Restart(); }
+            } catch {
+                Dispose();
+                retry.Restart();
+            }
+            return State.Unknown;
+        }
+    }
+
+    sealed class Request {
+        internal readonly TaskCompletionSource<State> Done=new TaskCompletionSource<State>();
+        internal readonly Stopwatch Age=Stopwatch.StartNew();
+        internal readonly H Window;
+        internal Request(H window) { Window=window; }
+    }
+
+    sealed class Worker {
+        readonly uint pid;
+        internal Request Pending;
+        internal Worker(uint id) { pid=id; }
+
+        internal void Run() {
+            H process=H.Zero;
+            try {
+                // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION。保留句柄以识别退出和 PID 重用。
+                process=PinyinHotkey.OpenProcess(0x101000,false,pid);
+                if (process==H.Zero) return;
+                var path=new System.Text.StringBuilder(32768);
+                int size=path.Capacity;
+                if (!PinyinHotkey.QueryFullProcessImageName(process,0,path,ref size)) return;
+                string exe=path.ToString();
+                if (!exe.EndsWith(@"\Illustrator.exe",StringComparison.OrdinalIgnoreCase)) return;
+                int major=FileVersionInfo.GetVersionInfo(exe).FileMajorPart;
+                if (major<=0) return;
+                using (var connection=new Connection(exe,major,RegistryValue,Attach)) {
+                    while (WaitForSingleObject(process,0)==WaitTimeout) {
+                        Request item;
+                        lock (gate) {
+                            if (stopping) return;
+                            item=Pending;
+                            if (item==null) { Monitor.Wait(gate,1000); continue; }
+                        }
+                        State result=connection.Query(()=>item.Age.ElapsedMilliseconds<TimeoutMs &&
+                            WaitForSingleObject(process,0)==WaitTimeout && PinyinHotkey.IsForegroundProcess(item.Window,pid));
+                        if (WaitForSingleObject(process,0)!=WaitTimeout) return;
+                        lock (gate) {
+                            Pending=null;
+                            item.Done.TrySetResult(result);
+                        }
+                    }
+                }
+            } catch {
+                // 权限不足、进程消失或版本不可读时均保留原按键。
+            } finally {
+                if (process!=H.Zero) PinyinHotkey.CloseHandle(process);
+                lock (gate) {
+                    workers.Remove(pid);
+                    if (Pending!=null) Pending.Done.TrySetResult(State.Unknown);
+                }
+            }
+        }
     }
 
     public static void Stop() {
-        stopping=true;
-        try { request.Set(); } catch { }
+        lock (gate) { stopping=true; Monitor.PulseAll(gate); }
     }
 
-    public static bool IsEditing() {
-        Start();
+    public static bool CanIntercept(H window,uint pid) {
+        if (pid==0) return false;
+        var item=new Request(window);
         lock (gate) {
-            if (pending) return true; // a previous COM query is still stuck: fail safe
-            pending=true;
-            completed.Reset();
-            request.Set();
-        }
-        if (!completed.WaitOne(150)) return true; // timeout/error: pass keys to the IME
-        lock (gate) {
-            pending=false;
-            return result!="0";
-        }
-    }
-
-    static void Loop() {
-        try { CoInitializeEx(IntPtr.Zero,0); } catch { }
-        while (!stopping) {
-            if (!request.WaitOne(500)) continue;
-            if (stopping) break;
-            string r=Query();
-            lock (gate) {
-                result=r;
-                pending=false;
-                completed.Set();
+            if (stopping) return false;
+            Worker worker;
+            if (!workers.TryGetValue(pid,out worker)) {
+                worker=new Worker(pid);
+                var thread=new Thread(worker.Run) { IsBackground=true, Name="PinyinHotkey-AI-"+pid };
+                thread.SetApartmentState(ApartmentState.MTA);
+                workers.Add(pid,worker);
+                try { thread.Start(); }
+                catch { workers.Remove(pid); return false; }
             }
+            if (worker.Pending!=null) return false;
+            worker.Pending=item;
+            Monitor.PulseAll(gate);
         }
-    }
-
-    static string Query() {
-        try {
-            if (illustrator==null) {
-                if ((DateTime.UtcNow-lastAttach).TotalMilliseconds<1000) return "E";
-                lastAttach=DateTime.UtcNow;
-                Type t=Type.GetTypeFromProgID("Illustrator.Application");
-                if (t==null) return "E";
-                Guid clsid=t.GUID;
-                object obj;
-                GetActiveObject(ref clsid,IntPtr.Zero,out obj);
-                if (obj==null) return "E";
-                illustrator=obj;
-            }
-            object r=illustrator.GetType().InvokeMember("DoJavaScript",BindingFlags.InvokeMethod,null,illustrator,new object[]{Script});
-            string s=r==null ? "E" : r.ToString().Trim();
-            return (s=="0" || s=="1") ? s : "E";
-        } catch {
-            illustrator=null;
-            return "E";
-        }
+        int remaining=TimeoutMs-(int)item.Age.ElapsedMilliseconds;
+        return remaining>0 && item.Done.Task.Wait(remaining) && item.Done.Task.Result==State.NotEditing;
     }
 }
