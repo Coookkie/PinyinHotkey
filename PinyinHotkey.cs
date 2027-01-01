@@ -17,7 +17,7 @@ using H = System.IntPtr;
 
 [assembly: AssemblyTitle("PinyinHotkey")]
 [assembly: AssemblyProduct("PinyinHotkey")]
-[assembly: AssemblyFileVersion("1.4.4.0")]
+[assembly: AssemblyFileVersion("1.5.0.0")]
 [assembly: AssemblyDescription("Single-key shortcuts for Chinese IME in design apps.")]
 
 class PinyinHotkey {
@@ -306,8 +306,10 @@ class PinyinHotkey {
         return GetForegroundWindow()==window && GetWindowThreadProcessId(window,out pid)!=0 && pid==expected;
     }
 
-    static bool Shortcut(Gui g) {
+    static bool Shortcut(Gui g, bool isPunctuation) {
         string app=Class(g.active), focus=Class(g.focus);
+        // 标点只在设计软件中作为单键快捷键转发。Windows 列表仍只处理 A–Z 首字母定位。
+        if (isPunctuation && !SupportsPunctuation(app)) return false;
         if (app=="TaskManagerWindow") return !serviceDesktop && !taskManagerEnabled && TaskManagerList(g, focus);
         if (taskManagerOnly) return false;
         if (app=="ZBrush") return ZBrushShortcut(g);
@@ -337,7 +339,7 @@ class PinyinHotkey {
             // Illustrator 2023 的画布控件是 OWL.Document 下的 DroverLord；
             // 它在“选中文字对象”和“正在编辑文字”时焦点、caret 都一样，必须向
             // 运行中的 Illustrator 查询 app.selection：只有 TextRange/Story 才
-            // 表示正在编辑，此时把字母交给输入法；否则继续作为工具快捷键。
+            // 表示正在编辑，此时把字母和标点都交给输入法；否则继续作为工具快捷键。
             bool inCanvas = focus=="illustrator";
             H h=g.focus;
             for (int i=0; i<8 && !inCanvas && h!=H.Zero; i++) {
@@ -361,14 +363,49 @@ class PinyinHotkey {
         return GetGUIThreadInfo(0,ref check) && check.active==g.active && check.focus==g.focus &&
             check.caret==H.Zero && GetForegroundWindow()==g.active;
     }
+    // 主键盘上的无修饰标点键，按 VK_OEM_* 物理键位转发。不含 Shift 产生的符号，
+    // 也不含小键盘运算符、空格、回车、Esc、Tab 等编辑/候选窗控制键。
+    internal static bool IsPunctuationKey(int key) {
+        switch(key) {
+            case 0xBA: // ; :
+            case 0xBB: // = +
+            case 0xBC: // , <
+            case 0xBD: // - _
+            case 0xBE: // . >
+            case 0xBF: // / ?
+            case 0xC0: // ` ~
+            case 0xDB: // [ {
+            case 0xDC: // \ |
+            case 0xDD: // ] }
+            case 0xDE: // ' "
+            case 0xE2: // ISO 额外键（部分键盘的 \ |）
+                return true;
+            default:
+                return false;
+        }
+    }
+    internal static bool IsShortcutKey(int key) {
+        return (key>=65 && key<=90) || IsPunctuationKey(key);
+    }
+    // 只对具有单键工具快捷键的设计软件启用标点；Shell、桌面、任务管理器
+    // 仍保持 A–Z 首字母定位，避免向列表投递无意义的标点。
+    internal static bool SupportsPunctuation(string app) {
+        return app=="Photoshop" || app=="illustrator" || app=="ZBrush";
+    }
+    internal static bool IsUnmodifiedShortcutKey(int key,bool modifierDown) {
+        return !modifierDown && IsShortcutKey(key);
+    }
     static readonly int[] Modifiers = { 16, 17, 18, 91, 92 };
     static H Route(int code,H msg,H data) {
         if (code == 0 && msg == (H)0x100) {
             int key = Marshal.ReadInt32(data);
-            if (key >= 65 && key <= 90 && !Array.Exists(Modifiers, k => GetAsyncKeyState(k) < 0)) {
+            // Shift、Ctrl、Alt、Win 仍保留原路径；标点只处理无修饰单键。
+            bool modifierDown = Array.Exists(Modifiers, k => GetAsyncKeyState(k) < 0);
+            if (IsUnmodifiedShortcutKey(key,modifierDown)) {
                 var g = new Gui { size = Marshal.SizeOf(typeof(Gui)) };
                 bool valid = GetGUIThreadInfo(0, ref g) && g.caret == H.Zero && g.focus != H.Zero;
-                if (valid && Shortcut(g) && PostMessageW(g.focus, 0x100, (H)key, (H)(1 | (Marshal.ReadInt32(data,4) << 16))))
+                if (valid && Shortcut(g,IsPunctuationKey(key)) &&
+                    PostMessageW(g.focus, 0x100, (H)key, (H)(1 | (Marshal.ReadInt32(data,4) << 16))))
                     return (H)1;
             }
         }
@@ -417,7 +454,7 @@ class PinyinHotkey {
         using (var timer = new System.Windows.Forms.Timer { Interval = 250 })
         using (var launcher = new BackgroundWorker()) {
             const string enable = "启用任务管理器支持（需要管理员权限）";
-            const string trayTitle = "PinyinHotkey 1.4.4";
+            const string trayTitle = "PinyinHotkey 1.5.0";
             const string exitHint = " · 右键菜单退出";
             var item = new ToolStripMenuItem(enable);
             menu.Items.Add(item);
